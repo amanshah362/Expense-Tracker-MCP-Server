@@ -1,6 +1,6 @@
-
 import os
 import json
+import asyncio
 import turso_serverless
 
 from pathlib import Path
@@ -40,7 +40,7 @@ def get_db_connection():
 
 
 # ============================================================
-# DATABASE INITIALIZATION
+# DATABASE INITIALIZATION (runs once at startup, sync is fine)
 # ============================================================
 
 def init_db():
@@ -66,7 +66,6 @@ def init_db():
         conn.close()
 
 
-# Initialize database when server starts
 init_db()
 
 
@@ -86,25 +85,10 @@ def rows_to_dicts(cursor):
 
 
 # ============================================================
-# TOOL 1: ADD EXPENSE
+# SYNC DATABASE FUNCTIONS (blocking code yahan rahega)
 # ============================================================
 
-@mcp.tool()
-def add_expense(
-    date: str,
-    amount: float,
-    category: str,
-    subcategory: str = "",
-    note: str = ""
-):
-    """Add a new expense entry to the database."""
-
-    if amount <= 0:
-        return {
-            "status": "error",
-            "message": "Expense amount must be greater than zero."
-        }
-
+def _add_expense(date, amount, category, subcategory, note):
     conn = get_db_connection()
 
     try:
@@ -131,12 +115,144 @@ def add_expense(
         conn.close()
 
 
+def _update_expense(id, updates):
+    set_clause = ", ".join(
+        f"{column} = ?" for column in updates
+    )
+
+    params = list(updates.values()) + [id]
+
+    conn = get_db_connection()
+
+    try:
+        cur = conn.execute(
+            f"UPDATE expenses SET {set_clause} WHERE id = ?",
+            params
+        )
+
+        if cur.rowcount == 0:
+            return {
+                "status": "error",
+                "message": f"No expense found with id {id}."
+            }
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "id": id,
+            "updated_fields": list(updates.keys()),
+            "message": "Expense updated successfully."
+        }
+
+    finally:
+        conn.close()
+
+
+def _delete_expense(id):
+    conn = get_db_connection()
+
+    try:
+        cur = conn.execute(
+            "DELETE FROM expenses WHERE id = ?",
+            (id,)
+        )
+
+        if cur.rowcount == 0:
+            return {
+                "status": "error",
+                "message": f"No expense found with id {id}."
+            }
+
+        conn.commit()
+
+        return {
+            "status": "ok",
+            "deleted_id": id,
+            "message": "Expense deleted successfully."
+        }
+
+    finally:
+        conn.close()
+
+
+def _list_expenses(start_date, end_date):
+    conn = get_db_connection()
+
+    try:
+        cur = conn.execute(
+            """
+            SELECT id, date, amount, category, subcategory, note
+            FROM expenses
+            WHERE date BETWEEN ? AND ?
+            ORDER BY date ASC, id ASC
+            """,
+            (start_date, end_date)
+        )
+
+        return rows_to_dicts(cur)
+
+    finally:
+        conn.close()
+
+
+def _summarize(start_date, end_date, category):
+    query = """
+        SELECT category, SUM(amount) AS total_amount
+        FROM expenses
+        WHERE date BETWEEN ? AND ?
+    """
+
+    params = [start_date, end_date]
+
+    if category is not None:
+        query += " AND category = ?"
+        params.append(category)
+
+    query += " GROUP BY category ORDER BY category ASC"
+
+    conn = get_db_connection()
+
+    try:
+        cur = conn.execute(query, params)
+
+        return rows_to_dicts(cur)
+
+    finally:
+        conn.close()
+
+
+# ============================================================
+# TOOL 1: ADD EXPENSE
+# ============================================================
+
+@mcp.tool()
+async def add_expense(
+    date: str,
+    amount: float,
+    category: str,
+    subcategory: str = "",
+    note: str = ""
+):
+    """Add a new expense entry to the database."""
+
+    if amount <= 0:
+        return {
+            "status": "error",
+            "message": "Expense amount must be greater than zero."
+        }
+
+    return await asyncio.to_thread(
+        _add_expense, date, amount, category, subcategory, note
+    )
+
+
 # ============================================================
 # TOOL 2: UPDATE EXPENSE
 # ============================================================
 
 @mcp.tool()
-def update_expense(
+async def update_expense(
     id: int,
     date: str | None = None,
     amount: float | None = None,
@@ -172,37 +288,7 @@ def update_expense(
             "message": "Expense amount must be greater than zero."
         }
 
-    set_clause = ", ".join(
-        f"{column} = ?" for column in updates
-    )
-
-    params = list(updates.values()) + [id]
-
-    conn = get_db_connection()
-
-    try:
-        cur = conn.execute(
-            f"UPDATE expenses SET {set_clause} WHERE id = ?",
-            params
-        )
-
-        if cur.rowcount == 0:
-            return {
-                "status": "error",
-                "message": f"No expense found with id {id}."
-            }
-
-        conn.commit()
-
-        return {
-            "status": "ok",
-            "id": id,
-            "updated_fields": list(updates.keys()),
-            "message": "Expense updated successfully."
-        }
-
-    finally:
-        conn.close()
+    return await asyncio.to_thread(_update_expense, id, updates)
 
 
 # ============================================================
@@ -210,33 +296,10 @@ def update_expense(
 # ============================================================
 
 @mcp.tool()
-def delete_expense(id: int):
+async def delete_expense(id: int):
     """Delete an expense using its ID."""
 
-    conn = get_db_connection()
-
-    try:
-        cur = conn.execute(
-            "DELETE FROM expenses WHERE id = ?",
-            (id,)
-        )
-
-        if cur.rowcount == 0:
-            return {
-                "status": "error",
-                "message": f"No expense found with id {id}."
-            }
-
-        conn.commit()
-
-        return {
-            "status": "ok",
-            "deleted_id": id,
-            "message": "Expense deleted successfully."
-        }
-
-    finally:
-        conn.close()
+    return await asyncio.to_thread(_delete_expense, id)
 
 
 # ============================================================
@@ -244,32 +307,12 @@ def delete_expense(id: int):
 # ============================================================
 
 @mcp.tool()
-def list_expenses(start_date: str, end_date: str):
+async def list_expenses(start_date: str, end_date: str):
     """List all expenses within an inclusive date range."""
 
-    conn = get_db_connection()
-
-    try:
-        cur = conn.execute(
-            """
-            SELECT
-                id,
-                date,
-                amount,
-                category,
-                subcategory,
-                note
-            FROM expenses
-            WHERE date BETWEEN ? AND ?
-            ORDER BY date ASC, id ASC
-            """,
-            (start_date, end_date)
-        )
-
-        return rows_to_dicts(cur)
-
-    finally:
-        conn.close()
+    return await asyncio.to_thread(
+        _list_expenses, start_date, end_date
+    )
 
 
 # ============================================================
@@ -277,38 +320,16 @@ def list_expenses(start_date: str, end_date: str):
 # ============================================================
 
 @mcp.tool()
-def summarize(
+async def summarize(
     start_date: str,
     end_date: str,
     category: str | None = None
 ):
     """Summarize expenses by category within an inclusive date range."""
 
-    query = """
-        SELECT
-            category,
-            SUM(amount) AS total_amount
-        FROM expenses
-        WHERE date BETWEEN ? AND ?
-    """
-
-    params = [start_date, end_date]
-
-    if category is not None:
-        query += " AND category = ?"
-        params.append(category)
-
-    query += " GROUP BY category ORDER BY category ASC"
-
-    conn = get_db_connection()
-
-    try:
-        cur = conn.execute(query, params)
-
-        return rows_to_dicts(cur)
-
-    finally:
-        conn.close()
+    return await asyncio.to_thread(
+        _summarize, start_date, end_date, category
+    )
 
 
 # ============================================================
